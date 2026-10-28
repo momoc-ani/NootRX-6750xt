@@ -151,10 +151,9 @@ UInt64 X6000::runQueueProbe(UInt32 probe, UInt64 a0, UInt64 a1, UInt64 a2, UInt6
         if (channel != nullptr) {
             const auto submitted = *reinterpret_cast<UInt32 *>(channel + GfxDiagPolicy::HwChannelSubmittedOffset);
             const auto completed = *reinterpret_cast<UInt32 *>(channel + GfxDiagPolicy::HwChannelCompletedOffset);
-            UInt64 uptimeNs = 0;
-            absolutetime_to_nanoseconds(mach_absolute_time(), &uptimeNs);
-            const auto timestamp = a1 != 0 ? *reinterpret_cast<UInt32 *>(a1 + GfxDiagPolicy::SubmitInfoTimestampOffset) : submitted;
-            diag->recordQueueAnchor(0, 0, timestamp, submitted, completed, uptimeNs);
+            const auto timestamp = a1 != 0 ?
+                *reinterpret_cast<UInt32 *>(a1 + GfxDiagPolicy::SubmitInfoTimestampOffset) : submitted;
+            diag->recordQueueAnchor(0, 0, timestamp, submitted, completed);
         }
     } else if (probe == 1) {
         diag->channelComplete(a0);
@@ -162,12 +161,11 @@ UInt64 X6000::runQueueProbe(UInt32 probe, UInt64 a0, UInt64 a1, UInt64 a2, UInt6
         if (channel != nullptr) {
             const auto submitted = *reinterpret_cast<UInt32 *>(channel + GfxDiagPolicy::HwChannelSubmittedOffset);
             const auto completed = *reinterpret_cast<UInt32 *>(channel + GfxDiagPolicy::HwChannelCompletedOffset);
-            UInt64 uptimeNs = 0;
-            absolutetime_to_nanoseconds(mach_absolute_time(), &uptimeNs);
-            diag->recordQueueAnchor(1, 0, completed, submitted, completed, uptimeNs);
+            diag->recordQueueAnchor(1, 0, completed, submitted, completed);
         }
+    } else {
+        diag->noteWorkSubmitted();
     }
-    else { diag->noteWorkSubmitted(); }
 
     const auto original = callback->orgQueueProbes[probe];
     if (original == 0) { return 0; }
@@ -189,6 +187,9 @@ UInt64 X6000::wrapWorkSubmitted(UInt64 a0, UInt64 a1, UInt64 a2, UInt64 a3, UInt
 }
 
 UInt64 X6000::wrapMapCmdBuffers(UInt64 a0, UInt64 a1, UInt64 a2, UInt64 a3, UInt64 a4, UInt64 a5) {
+    (void)a3;
+    (void)a4;
+    (void)a5;
     const auto original = callback->orgMapCmdBuffers;
     typedef void (*MapFunc)(UInt64, UInt32, UInt64);
     // The resolved symbol is a void-style helper with ABI (commandBuffer, count, mappedArray).
@@ -214,10 +215,10 @@ void X6000::captureMappedCommand(UInt64 gpuAddress, UInt32 sizeDwords, UInt64 ma
     const auto ibBase = (static_cast<UInt64>(NootRXMain::callback->readReg32(mmCP_IB1_BASE_HI) & 0xFFFF) << 32) |
         NootRXMain::callback->readReg32(mmCP_IB1_BASE_LO);
     if (ibBase != gpuAddress) { return; }
-    const auto bufSize = NootRXMain::callback->readReg32(mmCP_IB1_BUFSZ);
+    const auto bufSize = NootRXMain::callback->readReg32(mmCP_IB1_CMD_BUFSZ);
     const auto remain = NootRXMain::callback->readReg32(mmCP_IB1_BUFSZ_REMAIN);
     const auto consumed = bufSize >= remain ? bufSize - remain : 0;
-    diag->storeCommandCapture(gpuAddress, sizeDwords, consumed,
+    diag->storeCommandCapture(gpuAddress, sizeDwords, bufSize, remain, consumed, mappedAddress,
         reinterpret_cast<const UInt32 *>(mappedAddress), count);
 }
 
@@ -242,20 +243,21 @@ void X6000::captureHangRegisters() {
 
 void X6000::sampleProgress(GfxDiag *diag, UInt32 sampleId, UInt32 reason) {
     if (diag == nullptr) { return; }
-    captureProgressSnapshot(diag, sampleId);
-    (void)reason;
+    captureProgressSnapshot(diag, sampleId, reason == 3 ? GfxDiagPolicy::LightProgressRegisterCount :
+        GfxDiagPolicy::FullProgressRegisterCount);
 }
 
-void X6000::captureProgressSnapshot(GfxDiag *diag, UInt32 sampleId) {
+void X6000::captureProgressSnapshot(GfxDiag *diag, UInt32 sampleId, UInt32 registerLimit) {
     // These registers form one causal sample: ring movement, IB consumption, parser
     // positions, CP backpressure, and the top-level GRBM busy state.
     static constexpr UInt32 registers[] = {
-        mmCP_IB1_BASE_LO, mmCP_IB1_BASE_HI, mmCP_IB1_BUFSZ, mmCP_IB1_BUFSZ_REMAIN,
+        mmCP_IB1_BASE_LO, mmCP_IB1_BASE_HI, mmCP_IB1_CMD_BUFSZ, mmCP_IB1_BUFSZ_REMAIN,
         mmCP_RB0_RPTR, mmCP_RB0_WPTR, mmCP_PFP_INSTR_PNTR, mmCP_ME_INSTR_PNTR,
         mmCP_STALLED_STAT1, mmCP_STALLED_STAT2, mmCP_STALLED_STAT3, mmCP_BUSY_STAT,
         mmCP_STAT, mmCP_CPF_STATUS, mmGRBM_STATUS, mmGRBM_STATUS2,
     };
-    for (UInt32 index = 0; index < arrsize(registers); index += 1) {
+    const auto count = registerLimit < arrsize(registers) ? registerLimit : static_cast<UInt32>(arrsize(registers));
+    for (UInt32 index = 0; index < count; index += 1) {
         diag->record(GfxDiagTag::ProgressSample, sampleId, registers[index],
             NootRXMain::callback->readReg32(registers[index]));
     }
@@ -296,7 +298,7 @@ UInt32 X6000::wrapGetExecutionPoint(void *, void *, UInt64 gpuAddress, UInt32 si
     auto *main = NootRXMain::callback;
     const UInt64 ibBase = (static_cast<UInt64>(main->readReg32(mmCP_IB1_BASE_HI) & 0xFFFF) << 32) |
                           main->readReg32(mmCP_IB1_BASE_LO);
-    const auto bufSize = main->readReg32(mmCP_IB1_BUFSZ);
+    const auto bufSize = main->readReg32(mmCP_IB1_CMD_BUFSZ);
     const auto remain = main->readReg32(mmCP_IB1_BUFSZ_REMAIN);
     const UInt32 consumed = bufSize >= remain ? bufSize - remain : 0;
 

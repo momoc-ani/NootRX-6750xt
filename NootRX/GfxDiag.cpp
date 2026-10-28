@@ -142,30 +142,58 @@ void GfxDiag::sampleProgress(UInt32 reason) {
     // The marker lets user space group the following register events and distinguish
     // periodic stall samples from the two reset-entry samples.
     this->record(GfxDiagTag::ProgressSample, sampleId, 0xFFFFFFFFU, reason);
+    this->capturePowerSnapshot(sampleId);
     this->progressSampler(this, sampleId, reason);
 }
 
-void GfxDiag::recordQueueAnchor(UInt32 kind, UInt32 channelIndex, UInt32 timestamp, UInt32 submitted,
-    UInt32 completed, UInt64 uptimeNs) {
-    if (!this->enabled || this->lock == nullptr) { return; }
+void GfxDiag::capturePowerSnapshot(UInt32 sampleId) {
+    UInt32 messageIds[8] {};
+    UInt32 deltas[8] {};
+    UInt32 changedCount = 0;
 
-    const auto sequence = ++this->queueAnchorSequence;
-    this->record(GfxDiagTag::QueueAnchor, channelIndex, timestamp, kind, static_cast<SInt32>(sequence));
-    this->record(GfxDiagTag::QueueAnchor, submitted, completed, static_cast<UInt32>(uptimeNs >> 32),
-        static_cast<SInt32>(uptimeNs & 0xFFFFFFFFU));
+    const auto interruptState = IOSimpleLockLockDisableInterrupt(this->lock);
+    for (UInt32 id = 0; id < GfxDiagPolicy::MaxSmuMessages && changedCount < 8; id += 1) {
+        const auto current = this->smuMessageCounters[id];
+        const auto previous = this->sampledSmuMessageCounters[id];
+        if (current == previous) { continue; }
+        messageIds[changedCount] = id;
+        deltas[changedCount] = current - previous;
+        this->sampledSmuMessageCounters[id] = current;
+        changedCount += 1;
+    }
+    IOSimpleLockUnlockEnableInterrupt(this->lock, interruptState);
+
+    for (UInt32 index = 0; index < changedCount; index += 1) {
+        this->record(GfxDiagTag::PowerSnapshot, sampleId, messageIds[index], deltas[index]);
+    }
 }
 
-void GfxDiag::storeCommandCapture(UInt64 gpuAddress, UInt32 sizeDwords, UInt32 consumedDwords,
-    const UInt32 *words, UInt32 wordCount) {
+void GfxDiag::recordQueueAnchor(UInt32 kind, UInt32 channelIndex, UInt32 timestamp, UInt32 submitted,
+    UInt32 completed) {
+    if (!this->enabled || this->lock == nullptr) { return; }
+
+    const auto interruptState = IOSimpleLockLockDisableInterrupt(this->lock);
+    const auto sequence = ++this->queueAnchorSequence;
+    IOSimpleLockUnlockEnableInterrupt(this->lock, interruptState);
+    this->record(GfxDiagTag::QueueAnchor, channelIndex, timestamp, kind, static_cast<SInt32>(sequence));
+    this->record(GfxDiagTag::QueueAnchor, submitted, completed, kind, static_cast<SInt32>(sequence));
+}
+
+void GfxDiag::storeCommandCapture(UInt64 gpuAddress, UInt32 commandSizeDwords, UInt32 cpCmdSizeDwords,
+    UInt32 remainDwords, UInt32 consumedDwords, UInt64 mappedAddress, const UInt32 *words, UInt32 wordCount) {
     if (!this->enabled || this->lock == nullptr || words == nullptr) { return; }
 
     const auto count = wordCount > GfxDiagPolicy::CommandCaptureMaxDwords ?
         GfxDiagPolicy::CommandCaptureMaxDwords : wordCount;
     const auto interruptState = IOSimpleLockLockDisableInterrupt(this->lock);
     this->commandCaptureGpuAddress = gpuAddress;
-    this->commandCaptureSizeDwords = sizeDwords;
+    this->commandCaptureCommandSizeDwords = commandSizeDwords;
+    this->commandCaptureCpCmdSizeDwords = cpCmdSizeDwords;
+    this->commandCaptureRemainDwords = remainDwords;
     this->commandCaptureConsumedDwords = consumedDwords;
+    this->commandCaptureMappedDwords = count;
     this->commandCaptureCount = count;
+    this->commandCaptureUptimeNanoseconds = uptimeNanoseconds();
     for (UInt32 index = 0; index < count; index += 1) { this->commandCaptureWords[index] = words[index]; }
     FenceObservation foundFences[8] {};
     UInt32 foundFenceCount = 0;
@@ -180,6 +208,15 @@ void GfxDiag::storeCommandCapture(UInt64 gpuAddress, UInt32 sizeDwords, UInt32 c
             (static_cast<UInt64>(this->commandCaptureWords[index + 4]) << 32);
         fence.expected = static_cast<UInt64>(this->commandCaptureWords[index + 5]) |
             (static_cast<UInt64>(this->commandCaptureWords[index + 6]) << 32);
+        const auto mappedBytes = static_cast<UInt64>(count) * sizeof(UInt32);
+        const auto isKernelMapped = (mappedAddress & 0xFFFF800000000000ULL) == 0xFFFF800000000000ULL;
+        if (isKernelMapped &&
+            GfxDiagPolicy::containsGpuRange(gpuAddress, mappedBytes, fence.address, sizeof(UInt64))) {
+            const auto mappedOffset = fence.address - gpuAddress;
+            const auto *actualWords = reinterpret_cast<const UInt32 *>(mappedAddress + mappedOffset);
+            fence.actual = static_cast<UInt64>(actualWords[0]) | (static_cast<UInt64>(actualWords[1]) << 32);
+            fence.actualAvailable = true;
+        }
     }
     this->fenceCount = foundFenceCount;
     for (UInt32 index = 0; index < foundFenceCount; index += 1) { this->fences[index] = foundFences[index]; }
@@ -187,9 +224,14 @@ void GfxDiag::storeCommandCapture(UInt64 gpuAddress, UInt32 sizeDwords, UInt32 c
     for (UInt32 index = 0; index < foundFenceCount; index += 1) {
         const auto &fence = this->fences[index];
         this->record(GfxDiagTag::FenceAnchor, fence.offset,
-            static_cast<UInt32>(fence.address), static_cast<UInt32>(fence.expected), -1);
+            static_cast<UInt32>(fence.address), static_cast<UInt32>(fence.expected),
+            fence.actualAvailable ? 1 : 0);
+        if (fence.actualAvailable) {
+            this->record(GfxDiagTag::FenceActual, fence.offset, static_cast<UInt32>(fence.actual),
+                static_cast<UInt32>(fence.actual >> 32));
+        }
     }
-    this->record(GfxDiagTag::ProgressSample, count, sizeDwords, consumedDwords);
+    this->record(GfxDiagTag::CommandCaptureSummary, commandSizeDwords, cpCmdSizeDwords, remainDwords, consumedDwords);
 }
 
 // Maps one channel object to a stable small index; kernel pointers never leave the kext.
@@ -292,9 +334,11 @@ void GfxDiag::publishDump(const char *reason) {
         const auto captureWords = captureCount > GfxDiagPolicy::CommandCaptureMaxDwords ?
             GfxDiagPolicy::CommandCaptureMaxDwords : captureCount;
         used += static_cast<size_t>(snprintf(this->dumpBuffer + used, GfxDiagPolicy::DumpLength - used,
-            "commandCapture gpu=0x%llx size=0x%x consumed=0x%x words=0x%x\n",
-            this->commandCaptureGpuAddress, this->commandCaptureSizeDwords,
-            this->commandCaptureConsumedDwords, captureWords));
+            "commandCapture gpu=0x%llx amdSize=0x%x cpCmdSize=0x%x cpRemain=0x%x consumed=0x%x mapped=0x%x tNs=%llu\n",
+            this->commandCaptureGpuAddress, this->commandCaptureCommandSizeDwords,
+            this->commandCaptureCpCmdSizeDwords, this->commandCaptureRemainDwords,
+            this->commandCaptureConsumedDwords, this->commandCaptureMappedDwords,
+            this->commandCaptureUptimeNanoseconds));
         for (UInt32 index = 0; index < captureWords && used < GfxDiagPolicy::DumpLength; index += 8) {
             used += static_cast<size_t>(snprintf(this->dumpBuffer + used, GfxDiagPolicy::DumpLength - used,
                 "cmd[%04x]", index));
@@ -307,13 +351,19 @@ void GfxDiag::publishDump(const char *reason) {
         }
         for (UInt32 index = 0; index < this->fenceCount && used < GfxDiagPolicy::DumpLength; index += 1) {
             const auto &fence = this->fences[index];
-            used += static_cast<size_t>(snprintf(this->dumpBuffer + used, GfxDiagPolicy::DumpLength - used,
-                "fence offset=0x%x address=0x%llx expected=0x%llx actual=unavailable\n",
-                fence.offset, fence.address, fence.expected));
+            if (fence.actualAvailable) {
+                used += static_cast<size_t>(snprintf(this->dumpBuffer + used, GfxDiagPolicy::DumpLength - used,
+                    "fence offset=0x%x address=0x%llx expected=0x%llx actual=0x%llx available=1\n",
+                    fence.offset, fence.address, fence.expected, fence.actual));
+            } else {
+                used += static_cast<size_t>(snprintf(this->dumpBuffer + used, GfxDiagPolicy::DumpLength - used,
+                    "fence offset=0x%x address=0x%llx expected=0x%llx actual=unavailable available=0\n",
+                    fence.offset, fence.address, fence.expected));
+            }
         }
     }
 
-    const size_t perEntry = 112;
+    const size_t perEntry = 160;
     const size_t available = used < GfxDiagPolicy::DumpLength ? GfxDiagPolicy::DumpLength - used : 0;
     const size_t maxEntries = available / perEntry;
     const size_t skip = count > maxEntries ? count - maxEntries : 0;
@@ -321,12 +371,12 @@ void GfxDiag::publishDump(const char *reason) {
         const auto &event = this->ring[(start + index) % GfxDiagPolicy::RingCapacity];
         if (event.text[0] != '\0') {
             used += static_cast<size_t>(snprintf(this->dumpBuffer + used, GfxDiagPolicy::DumpLength - used,
-                "seq=%llu t=%llus tag=%u a=%u text=%s\n", event.seq, event.uptimeSeconds, event.tag, event.a,
-                event.text));
+                "seq=%llu t=%llus ns=%llu tag=%u a=%u text=%s\n", event.seq, event.uptimeSeconds,
+                event.uptimeNanoseconds, event.tag, event.a, event.text));
         } else {
             used += static_cast<size_t>(snprintf(this->dumpBuffer + used, GfxDiagPolicy::DumpLength - used,
-                "seq=%llu t=%llus tag=%u a=%u b=%u c=%u r=%d\n", event.seq, event.uptimeSeconds, event.tag,
-                event.a, event.b, event.c, static_cast<int>(event.result)));
+                "seq=%llu t=%llus ns=%llu tag=%u a=%u b=%u c=%u r=%d\n", event.seq, event.uptimeSeconds,
+                event.uptimeNanoseconds, event.tag, event.a, event.b, event.c, static_cast<int>(event.result)));
         }
     }
 
@@ -396,15 +446,19 @@ void GfxDiag::stallCheckCallback(thread_call_param_t param0, thread_call_param_t
     diag->workSubmittedReported = diag->workSubmittedCount;
     IOSimpleLockUnlockEnableInterrupt(diag->lock, interruptState);
 
-    bool hasStalled = false;
+    UInt64 longestBusySeconds = 0;
     for (UInt32 index = 0; index < ChannelSlots; index += 1) {
+        if (outstanding[index] > 0 && busySeconds[index] > longestBusySeconds) {
+            longestBusySeconds = busySeconds[index];
+        }
         if (outstanding[index] == 0 || busySeconds[index] < 3) { continue; }
-        hasStalled = true;
         diag->record(GfxDiagTag::QueueEvent, index, static_cast<UInt32>(busySeconds[index]), 3);
     }
-    // Start the detailed register stream only after the existing three-second
-    // stall threshold, so normal high-throughput workloads do not flood the ring.
-    if (hasStalled) { diag->sampleProgress(2); }
+    // Preserve the earliest one-second transitions as lightweight samples and expand
+    // to the full register set only after the established three-second threshold.
+    const auto stage = GfxDiagPolicy::progressSampleStage(longestBusySeconds);
+    if (stage == 1) { diag->sampleProgress(3); }
+    else if (stage == 2) { diag->sampleProgress(2); }
     if (workCount > 0) { diag->record(GfxDiagTag::QueueEvent, 0xFFFFU, workCount, 2); }
 
     if (diag->checkCall != nullptr) {
@@ -447,12 +501,13 @@ void GfxDiag::flush(const char *reason, bool force) {
 
 void GfxDiag::logEvent(const GfxDiagEvent &event) {
     if (event.text[0] != '\0') {
-        kprintf("NootRX_GFX seq=%llu t=%llus tag=%u a=%u text=%s\n", event.seq, event.uptimeSeconds, event.tag,
-            event.a, event.text);
+        kprintf("NootRX_GFX seq=%llu t=%llus ns=%llu tag=%u a=%u text=%s\n", event.seq, event.uptimeSeconds,
+            event.uptimeNanoseconds, event.tag, event.a, event.text);
         return;
     }
-    kprintf("NootRX_GFX seq=%llu t=%llus tag=%u a=%u b=%u c=%u result=%d\n", event.seq, event.uptimeSeconds,
-        event.tag, event.a, event.b, event.c, static_cast<int>(event.result));
+    kprintf("NootRX_GFX seq=%llu t=%llus ns=%llu tag=%u a=%u b=%u c=%u result=%d\n", event.seq,
+        event.uptimeSeconds, event.uptimeNanoseconds, event.tag, event.a, event.b, event.c,
+        static_cast<int>(event.result));
 }
 
 void GfxDiag::heartbeatCallback(thread_call_param_t param0, thread_call_param_t) {

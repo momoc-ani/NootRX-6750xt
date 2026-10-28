@@ -47,7 +47,7 @@ class X6000 {
 
     // Samples CP progress registers without writing any GPU state.
     static void sampleProgress(GfxDiag *, UInt32 sampleId, UInt32 reason);
-    static void captureProgressSnapshot(GfxDiag *, UInt32 sampleId);
+    static void captureProgressSnapshot(GfxDiag *, UInt32 sampleId, UInt32 registerLimit);
 
     // Replaces the Navi23 PM4 engine "execution point" stub so the hang report marks the stalled packet.
     static void installExecutionPointLocator(KernelPatcher &patcher, size_t id);
@@ -71,7 +71,7 @@ static constexpr UInt32 GcSegmentBase[2] = {0x1260, 0xA000};
 // programmed size and remaining size, all in dwords.
 static constexpr UInt32 mmCP_IB1_BASE_LO = 0xA000 + 0x20CC;
 static constexpr UInt32 mmCP_IB1_BASE_HI = 0xA000 + 0x20CD;
-static constexpr UInt32 mmCP_IB1_BUFSZ = 0xA000 + 0x20C0;
+static constexpr UInt32 mmCP_IB1_CMD_BUFSZ = 0xA000 + 0x20C0;
 static constexpr UInt32 mmCP_IB1_BUFSZ_REMAIN = 0xA000 + 0x20CE;
 // Segment-0 CP/GRBM registers used by progress snapshots.
 static constexpr UInt32 mmCP_STALLED_STAT3 = 0x1260 + 0x0F3C;

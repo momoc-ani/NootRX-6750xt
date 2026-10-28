@@ -10,11 +10,21 @@ static void testGfxDiagPolicy() {
     using namespace GfxDiagPolicy;
 
     assert(ProgressSampleSeconds == 1);
+    assert(FullProgressSampleSeconds == 3);
+    assert(LightProgressRegisterCount == 8);
+    assert(FullProgressRegisterCount == 16);
     assert(ResetProgressSamples == 2);
     assert(CommandCaptureMaxDwords == 0x480);
     assert(SubmitInfoTimestampOffset == 0x18);
     assert(HwChannelSubmittedOffset == 0x80);
     assert(HwChannelCompletedOffset == 0x84);
+    assert(progressSampleStage(0) == 0);
+    assert(progressSampleStage(1) == 1);
+    assert(progressSampleStage(2) == 1);
+    assert(progressSampleStage(3) == 2);
+    assert(containsGpuRange(0x400000000, 0x100, 0x400000080, 8));
+    assert(!containsGpuRange(0x400000000, 0x100, 0x4000000fc, 8));
+    assert(!containsGpuRange(0x400000000, 0x100, 0x300000000, 8));
 
     assert(!isTarget(false, TargetDeviceId));
     assert(isTarget(true, TargetDeviceId));

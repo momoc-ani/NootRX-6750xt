@@ -38,6 +38,10 @@ static constexpr uint64_t HeartbeatSeconds = 120;
 static constexpr uint64_t FlushCooldownSeconds = 300;
 // Progress snapshots are sampled once per second while GFX work remains outstanding.
 static constexpr uint64_t ProgressSampleSeconds = 1;
+// The first two seconds keep only the registers needed to find the first stalled stage.
+static constexpr uint64_t FullProgressSampleSeconds = 3;
+static constexpr uint32_t LightProgressRegisterCount = 8;
+static constexpr uint32_t FullProgressRegisterCount = 16;
 // Two explicit snapshots bracket the driver's hang-register capture at reset entry.
 static constexpr uint32_t ResetProgressSamples = 2;
 // Maximum number of dwords copied from a mapped command buffer for post-reset analysis.
@@ -46,6 +50,19 @@ static constexpr uint32_t CommandCaptureMaxDwords = 0x480;
 static constexpr uint32_t SubmitInfoTimestampOffset = 0x18;
 static constexpr uint32_t HwChannelSubmittedOffset = 0x80;
 static constexpr uint32_t HwChannelCompletedOffset = 0x84;
+
+// Maps an outstanding-work age to no sample, lightweight sample, or full sample.
+constexpr inline uint32_t progressSampleStage(uint64_t busySeconds) {
+    if (busySeconds < ProgressSampleSeconds) { return 0; }
+    return busySeconds < FullProgressSampleSeconds ? 1 : 2;
+}
+
+// Returns whether one byte range is fully contained in another without overflow.
+constexpr inline bool containsGpuRange(uint64_t base, uint64_t bytes, uint64_t address, uint64_t length) {
+    if (bytes == 0 || length == 0 || address < base) { return false; }
+    const uint64_t offset = address - base;
+    return offset < bytes && length <= bytes - offset;
+}
 
 // Returns whether the explicit diagnostics request targets the supported GPU.
 constexpr inline bool isTarget(bool requested, uint32_t deviceId) { return requested && deviceId == TargetDeviceId; }
