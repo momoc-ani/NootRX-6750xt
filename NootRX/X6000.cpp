@@ -46,6 +46,7 @@ bool X6000::processKext(KernelPatcher &patcher, size_t id, mach_vm_address_t sli
 #if NOOTRX_GFX_DIAG
         auto *gfxDiag = NootRXMain::callback->getGfxDiag();
         if (gfxDiag->isEnabled()) {
+            gfxDiag->setProgressSampler(sampleProgress);
             // Reset/hang probes: request a ring dump the moment the driver notices a hang or resets the GPU.
             RouteRequestPlus requests[] = {
                 {"__ZN26AMDRadeonX6000_AMDHardware17dumpASICHangStateEb", wrapDumpAsicHangState,
@@ -78,6 +79,12 @@ bool X6000::processKext(KernelPatcher &patcher, size_t id, mach_vm_address_t sli
             gfxDiag->record(GfxDiagTag::Boot, 0x3000, queueMask, 0);
             SYSLOG("X6000", "Queue probe route mask: 0x%X", queueMask);
 
+            RouteRequestPlus mapRequest {"__ZN28AMDRadeonX6000_IAMDHWChannel13mapCmdBuffersEP18AMD_COMMAND_BUFFERjP13AMD_MAPPED_CB",
+                wrapMapCmdBuffers, this->orgMapCmdBuffers};
+            const auto mapInstalled = mapRequest.route(patcher, id, slide, size);
+            if (!mapInstalled) { patcher.clearError(); }
+            gfxDiag->record(GfxDiagTag::Boot, 0x5001, mapInstalled ? 1 : 0, 0);
+
             installExecutionPointLocator(patcher, id);
         }
 
@@ -102,7 +109,13 @@ UInt64 X6000::runResetProbe(UInt32 probe, UInt64 a0, UInt64 a1, UInt64 a2, UInt6
     auto *diag = NootRXMain::callback->getGfxDiag();
     diag->record(GfxDiagTag::ResetEvent, probe, static_cast<UInt32>(a0), static_cast<UInt32>(a1));
     // The hang state must be sampled before the driver's own dump/reset touches the GPU.
-    if (probe == 0) { captureHangRegisters(); }
+    if (probe == 0) {
+        // Bracket the driver's hang-register capture so the next report can distinguish
+        // a persistent stall from a state sampled only after reset handling began.
+        diag->sampleProgress(0);
+        captureHangRegisters();
+        diag->sampleProgress(1);
+    }
     diag->requestDump();
 
     const auto original = callback->orgResetProbes[probe];
@@ -127,8 +140,28 @@ UInt64 X6000::wrapSignalTimeout(UInt64 a0, UInt64 a1, UInt64 a2, UInt64 a3, UInt
 // Feeds one queue probe into the busy/idle tracker and forwards all argument registers.
 UInt64 X6000::runQueueProbe(UInt32 probe, UInt64 a0, UInt64 a1, UInt64 a2, UInt64 a3, UInt64 a4, UInt64 a5) {
     auto *diag = NootRXMain::callback->getGfxDiag();
-    if (probe == 0) { diag->channelSubmit(a0); }
-    else if (probe == 1) { diag->channelComplete(a0); }
+    if (probe == 0) {
+        diag->channelSubmit(a0);
+        auto *channel = reinterpret_cast<UInt8 *>(a0);
+        if (channel != nullptr) {
+            const auto submitted = *reinterpret_cast<UInt32 *>(channel + GfxDiagPolicy::HwChannelSubmittedOffset);
+            const auto completed = *reinterpret_cast<UInt32 *>(channel + GfxDiagPolicy::HwChannelCompletedOffset);
+            UInt64 uptimeNs = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time(), &uptimeNs);
+            const auto timestamp = a1 != 0 ? *reinterpret_cast<UInt32 *>(a1 + GfxDiagPolicy::SubmitInfoTimestampOffset) : submitted;
+            diag->recordQueueAnchor(0, 0, timestamp, submitted, completed, uptimeNs);
+        }
+    } else if (probe == 1) {
+        diag->channelComplete(a0);
+        auto *channel = reinterpret_cast<UInt8 *>(a0);
+        if (channel != nullptr) {
+            const auto submitted = *reinterpret_cast<UInt32 *>(channel + GfxDiagPolicy::HwChannelSubmittedOffset);
+            const auto completed = *reinterpret_cast<UInt32 *>(channel + GfxDiagPolicy::HwChannelCompletedOffset);
+            UInt64 uptimeNs = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time(), &uptimeNs);
+            diag->recordQueueAnchor(1, 0, completed, submitted, completed, uptimeNs);
+        }
+    }
     else { diag->noteWorkSubmitted(); }
 
     const auto original = callback->orgQueueProbes[probe];
@@ -150,6 +183,37 @@ UInt64 X6000::wrapWorkSubmitted(UInt64 a0, UInt64 a1, UInt64 a2, UInt64 a3, UInt
     return runQueueProbe(2, a0, a1, a2, a3, a4, a5);
 }
 
+UInt64 X6000::wrapMapCmdBuffers(UInt64 a0, UInt64 a1, UInt64 a2, UInt64 a3, UInt64 a4, UInt64 a5) {
+    const auto original = callback->orgMapCmdBuffers;
+    typedef UInt64 (*MapFunc)(UInt64, UInt64, UInt64, UInt64, UInt64, UInt64);
+    const auto result = original == 0 ? 0 : reinterpret_cast<MapFunc>(original)(a0, a1, a2, a3, a4, a5);
+    if (result != 0 && a3 != 0) {
+        auto *mapped = reinterpret_cast<UInt64 *>(a3);
+        auto *buffer = reinterpret_cast<UInt8 *>(a1);
+        if (mapped[0] != 0 && buffer != nullptr) {
+            const auto size = *reinterpret_cast<UInt32 *>(buffer + 0x4);
+            const auto address = *reinterpret_cast<UInt64 *>(buffer + 0x10);
+            const auto count = size > GfxDiagPolicy::CommandCaptureMaxDwords ?
+                GfxDiagPolicy::CommandCaptureMaxDwords : size;
+            captureMappedCommand(address, size, mapped[0], count);
+        }
+    }
+    return result;
+}
+
+void X6000::captureMappedCommand(UInt64 gpuAddress, UInt32 sizeDwords, UInt64 mappedAddress, UInt32 count) {
+    auto *diag = NootRXMain::callback->getGfxDiag();
+    if (diag == nullptr || mappedAddress == 0 || count == 0) { return; }
+    const auto ibBase = (static_cast<UInt64>(NootRXMain::callback->readReg32(mmCP_IB1_BASE_HI) & 0xFFFF) << 32) |
+        NootRXMain::callback->readReg32(mmCP_IB1_BASE_LO);
+    if (ibBase != gpuAddress) { return; }
+    const auto bufSize = NootRXMain::callback->readReg32(mmCP_IB1_BUFSZ);
+    const auto remain = NootRXMain::callback->readReg32(mmCP_IB1_BUFSZ_REMAIN);
+    const auto consumed = bufSize >= remain ? bufSize - remain : 0;
+    diag->storeCommandCapture(gpuAddress, sizeDwords, consumed,
+        reinterpret_cast<const UInt32 *>(mappedAddress), count);
+}
+
 void X6000::captureHangRegisters() {
     auto *diag = NootRXMain::callback->getGfxDiag();
     const auto *list = diag->getHangRegisterList();
@@ -166,6 +230,27 @@ void X6000::captureHangRegisters() {
         if (segment >= arrsize(GcSegmentBase)) { continue; }
         const auto reg = GcSegmentBase[segment] + offset;
         diag->record(GfxDiagTag::HangRegister, index, reg, NootRXMain::callback->readReg32(reg));
+    }
+}
+
+void X6000::sampleProgress(GfxDiag *diag, UInt32 sampleId, UInt32 reason) {
+    if (diag == nullptr) { return; }
+    captureProgressSnapshot(diag, sampleId);
+    (void)reason;
+}
+
+void X6000::captureProgressSnapshot(GfxDiag *diag, UInt32 sampleId) {
+    // These registers form one causal sample: ring movement, IB consumption, parser
+    // positions, CP backpressure, and the top-level GRBM busy state.
+    static constexpr UInt32 registers[] = {
+        mmCP_IB1_BASE_LO, mmCP_IB1_BASE_HI, mmCP_IB1_BUFSZ, mmCP_IB1_BUFSZ_REMAIN,
+        mmCP_RB0_RPTR, mmCP_RB0_WPTR, mmCP_PFP_INSTR_PNTR, mmCP_ME_INSTR_PNTR,
+        mmCP_STALLED_STAT1, mmCP_STALLED_STAT2, mmCP_STALLED_STAT3, mmCP_BUSY_STAT,
+        mmCP_STAT, mmCP_CPF_STATUS, mmGRBM_STATUS, mmGRBM_STATUS2,
+    };
+    for (UInt32 index = 0; index < arrsize(registers); index += 1) {
+        diag->record(GfxDiagTag::ProgressSample, sampleId, registers[index],
+            NootRXMain::callback->readReg32(registers[index]));
     }
 }
 

@@ -27,12 +27,19 @@ enum class GfxDiagTag : UInt32 {
     HangRegister,
     // CP execution point handed to the hang report: a=consumed dwords, b=IB dwords, c=IB address low.
     ExecutionPoint,
+    // One progress-snapshot marker or register value: a=sample id, b=register/reason, c=value.
+    ProgressSample,
+    // Submit/completion anchor: a=channel index, b=timestamp, c=sample kind.
+    QueueAnchor,
+    // One RELEASE_MEM observation: a=packet offset, b=address low, c=expected low.
+    FenceAnchor,
 };
 
 // One fixed-size ring slot. Text is truncated and never contains kernel or GPU addresses.
 struct GfxDiagEvent {
     UInt64 seq;
     UInt64 uptimeSeconds;
+    UInt64 uptimeNanoseconds;
     UInt32 tag;
     UInt32 a;
     UInt32 b;
@@ -47,6 +54,8 @@ struct GfxDiagEvent {
 // compiles to nothing.
 class GfxDiag {
     public:
+    using ProgressSampler = void (*)(GfxDiag *, UInt32 sampleId, UInt32 reason);
+
     void configure(IOPCIDevice *, bool) {}
     bool isEnabled() const { return false; }
     void record(GfxDiagTag, UInt32, UInt32 = 0, UInt32 = 0, SInt32 = 0) {}
@@ -65,12 +74,18 @@ class GfxDiag {
     void channelComplete(UInt64) {}
     void noteWorkSubmitted() {}
     void setHangRegisterList(const UInt32 *, UInt32) {}
+    void setProgressSampler(ProgressSampler) {}
+    void sampleProgress(UInt32) {}
+    void recordQueueAnchor(UInt32, UInt32, UInt32, UInt32, UInt32, UInt64) {}
+    void storeCommandCapture(UInt64, UInt32, UInt32, const UInt32 *, UInt32) {}
 };
 
 #else
 
 class GfxDiag {
     public:
+    using ProgressSampler = void (*)(GfxDiag *, UInt32 sampleId, UInt32 reason);
+
     // Prepares the recorder for the detected GPU and starts the heartbeat when enabled.
     void configure(IOPCIDevice *provider, bool enabled);
 
@@ -109,6 +124,20 @@ class GfxDiag {
     const UInt32 *getHangRegisterList() const { return this->hangRegisterList; }
     UInt32 getHangRegisterCount() const { return this->hangRegisterCount; }
 
+    // Installs the read-only accelerator sampler used by the one-second stall tracker.
+    void setProgressSampler(ProgressSampler sampler) { this->progressSampler = sampler; }
+
+    // Emits a marker and invokes the accelerator sampler without changing hardware state.
+    void sampleProgress(UInt32 reason);
+
+    // Records a bounded submission or completion anchor with verified channel fields.
+    void recordQueueAnchor(UInt32 kind, UInt32 channelIndex, UInt32 timestamp, UInt32 submitted,
+        UInt32 completed, UInt64 uptimeNanoseconds);
+
+    // Copies a mapped command buffer into the bounded capture area and extracts fence packets later.
+    void storeCommandCapture(UInt64 gpuAddress, UInt32 sizeDwords, UInt32 consumedDwords,
+        const UInt32 *words, UInt32 wordCount);
+
     // Publishes the current ring as one bounded IORegistry string for a user-space collector.
     void publishDump(const char *reason);
 
@@ -140,6 +169,9 @@ class GfxDiag {
     // Returns the seconds since boot for event timestamps.
     static UInt64 uptimeSeconds();
 
+    // Returns monotonic uptime with nanosecond precision for cross-component correlation.
+    static UInt64 uptimeNanoseconds();
+
     // Returns the stable index of one channel object, allocating a slot on first sight.
     UInt32 channelIndexLocked(UInt64 channel);
 
@@ -165,6 +197,21 @@ class GfxDiag {
     UInt32 probeMask {0};
     const UInt32 *hangRegisterList {nullptr};
     UInt32 hangRegisterCount {0};
+    ProgressSampler progressSampler {nullptr};
+    UInt32 progressSampleSequence {0};
+    UInt64 queueAnchorSequence {0};
+    UInt64 commandCaptureGpuAddress {0};
+    UInt32 commandCaptureSizeDwords {0};
+    UInt32 commandCaptureConsumedDwords {0};
+    UInt32 commandCaptureCount {0};
+    UInt32 commandCaptureWords[GfxDiagPolicy::CommandCaptureMaxDwords] {};
+    struct FenceObservation {
+        UInt32 offset {0};
+        UInt64 address {0};
+        UInt64 expected {0};
+    };
+    FenceObservation fences[8] {};
+    UInt32 fenceCount {0};
     UInt64 dumpSeq {0};
     UInt64 lastFlushSeconds {0};
     bool enabled {false};

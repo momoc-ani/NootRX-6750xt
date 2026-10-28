@@ -36,6 +36,16 @@ static constexpr size_t MaxSmuMessages = 256;
 static constexpr uint64_t HeartbeatSeconds = 120;
 // Minimum interval between logger-triggered flushes, in seconds.
 static constexpr uint64_t FlushCooldownSeconds = 300;
+// Progress snapshots are sampled once per second while GFX work remains outstanding.
+static constexpr uint64_t ProgressSampleSeconds = 1;
+// Two explicit snapshots bracket the driver's hang-register capture at reset entry.
+static constexpr uint32_t ResetProgressSamples = 2;
+// Maximum number of dwords copied from a mapped command buffer for post-reset analysis.
+static constexpr uint32_t CommandCaptureMaxDwords = 0x480;
+// Offsets verified against the Tahoe AMDRadeonX6000 submit/completion functions.
+static constexpr uint32_t SubmitInfoTimestampOffset = 0x18;
+static constexpr uint32_t HwChannelSubmittedOffset = 0x80;
+static constexpr uint32_t HwChannelCompletedOffset = 0x84;
 
 // Returns whether the explicit diagnostics request targets the supported GPU.
 constexpr inline bool isTarget(bool requested, uint32_t deviceId) { return requested && deviceId == TargetDeviceId; }

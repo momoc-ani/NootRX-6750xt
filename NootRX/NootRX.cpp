@@ -281,6 +281,14 @@ bool NootRXMain::applyPowerOverrides(OSDictionary *driver) {
         const bool stored = properties->setObject(property.name, number);
         number->release();
         if (!stored) { return applied; }
+        // Record the value that was actually accepted into the injected property dictionary.
+        // This distinguishes a requested boot argument from a value that reached the driver.
+#if NOOTRX_GFX_DIAG
+        if (this->gfxDiag.isEnabled()) {
+            this->gfxDiag.record(GfxDiagTag::Boot, 0x5000U | static_cast<UInt32>(property.field),
+                this->powerOverrides.value(property.field), 1);
+        }
+#endif
         applied = true;
     }
 

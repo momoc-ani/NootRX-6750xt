@@ -61,7 +61,8 @@ void GfxDiag::record(GfxDiagTag tag, UInt32 a, UInt32 b, UInt32 c, SInt32 result
     const auto interruptState = IOSimpleLockLockDisableInterrupt(this->lock);
     auto &event = this->ring[this->writeIndex];
     event.seq = this->nextSeq++;
-    event.uptimeSeconds = uptimeSeconds();
+    event.uptimeNanoseconds = uptimeNanoseconds();
+    event.uptimeSeconds = event.uptimeNanoseconds / 1000000000ULL;
     event.tag = static_cast<UInt32>(tag);
     event.a = a;
     event.b = b;
@@ -80,7 +81,8 @@ void GfxDiag::recordMessage(GfxDiagTag tag, const char *message, UInt32 a) {
     const auto interruptState = IOSimpleLockLockDisableInterrupt(this->lock);
     auto &event = this->ring[this->writeIndex];
     event.seq = this->nextSeq++;
-    event.uptimeSeconds = uptimeSeconds();
+    event.uptimeNanoseconds = uptimeNanoseconds();
+    event.uptimeSeconds = event.uptimeNanoseconds / 1000000000ULL;
     event.tag = static_cast<UInt32>(tag);
     event.a = a;
     event.b = 0;
@@ -127,6 +129,67 @@ void GfxDiag::publishProbeMask(UInt32 mask) {
     if (this->provider != nullptr) {
         this->provider->setProperty("NootRX_GfxDiagProbeMask", static_cast<UInt64>(mask), 32);
     }
+}
+
+void GfxDiag::sampleProgress(UInt32 reason) {
+    if (!this->enabled || this->lock == nullptr || this->progressSampler == nullptr) { return; }
+
+    UInt32 sampleId = 0;
+    const auto interruptState = IOSimpleLockLockDisableInterrupt(this->lock);
+    sampleId = ++this->progressSampleSequence;
+    IOSimpleLockUnlockEnableInterrupt(this->lock, interruptState);
+
+    // The marker lets user space group the following register events and distinguish
+    // periodic stall samples from the two reset-entry samples.
+    this->record(GfxDiagTag::ProgressSample, sampleId, 0xFFFFFFFFU, reason);
+    this->progressSampler(this, sampleId, reason);
+}
+
+void GfxDiag::recordQueueAnchor(UInt32 kind, UInt32 channelIndex, UInt32 timestamp, UInt32 submitted,
+    UInt32 completed, UInt64 uptimeNs) {
+    if (!this->enabled || this->lock == nullptr) { return; }
+
+    const auto sequence = ++this->queueAnchorSequence;
+    this->record(GfxDiagTag::QueueAnchor, channelIndex, timestamp, kind, static_cast<SInt32>(sequence));
+    this->record(GfxDiagTag::QueueAnchor, submitted, completed, static_cast<UInt32>(uptimeNs >> 32),
+        static_cast<SInt32>(uptimeNs & 0xFFFFFFFFU));
+}
+
+void GfxDiag::storeCommandCapture(UInt64 gpuAddress, UInt32 sizeDwords, UInt32 consumedDwords,
+    const UInt32 *words, UInt32 wordCount) {
+    if (!this->enabled || this->lock == nullptr || words == nullptr) { return; }
+
+    const auto count = wordCount > GfxDiagPolicy::CommandCaptureMaxDwords ?
+        GfxDiagPolicy::CommandCaptureMaxDwords : wordCount;
+    const auto interruptState = IOSimpleLockLockDisableInterrupt(this->lock);
+    this->commandCaptureGpuAddress = gpuAddress;
+    this->commandCaptureSizeDwords = sizeDwords;
+    this->commandCaptureConsumedDwords = consumedDwords;
+    this->commandCaptureCount = count;
+    for (UInt32 index = 0; index < count; index += 1) { this->commandCaptureWords[index] = words[index]; }
+    FenceObservation foundFences[8] {};
+    UInt32 foundFenceCount = 0;
+    for (UInt32 index = 0; index + 7 < count && foundFenceCount < 8; index += 1) {
+        const auto header = this->commandCaptureWords[index];
+        if ((header & 0xFF00FF00U) != 0xC0004900U) { continue; }
+        const auto packetDwords = ((header >> 16) & 0x3FFFU) + 2U;
+        if (packetDwords < 8 || index + packetDwords > count) { continue; }
+        auto &fence = foundFences[foundFenceCount++];
+        fence.offset = index;
+        fence.address = static_cast<UInt64>(this->commandCaptureWords[index + 3]) |
+            (static_cast<UInt64>(this->commandCaptureWords[index + 4]) << 32);
+        fence.expected = static_cast<UInt64>(this->commandCaptureWords[index + 5]) |
+            (static_cast<UInt64>(this->commandCaptureWords[index + 6]) << 32);
+    }
+    this->fenceCount = foundFenceCount;
+    for (UInt32 index = 0; index < foundFenceCount; index += 1) { this->fences[index] = foundFences[index]; }
+    IOSimpleLockUnlockEnableInterrupt(this->lock, interruptState);
+    for (UInt32 index = 0; index < foundFenceCount; index += 1) {
+        const auto &fence = this->fences[index];
+        this->record(GfxDiagTag::FenceAnchor, fence.offset,
+            static_cast<UInt32>(fence.address), static_cast<UInt32>(fence.expected), -1);
+    }
+    this->record(GfxDiagTag::ProgressSample, count, sizeDwords, consumedDwords);
 }
 
 // Maps one channel object to a stable small index; kernel pointers never leave the kext.
@@ -222,6 +285,34 @@ void GfxDiag::publishDump(const char *reason) {
     }
     used += static_cast<size_t>(snprintf(this->dumpBuffer + used, GfxDiagPolicy::DumpLength - used, "\n"));
 
+    // Publish the bounded mapped command capture before the event ring so the report
+    // remains useful even when high-rate events consume the remaining dump space.
+    const auto captureCount = this->commandCaptureCount;
+    if (captureCount > 0 && used < GfxDiagPolicy::DumpLength) {
+        const auto captureWords = captureCount > GfxDiagPolicy::CommandCaptureMaxDwords ?
+            GfxDiagPolicy::CommandCaptureMaxDwords : captureCount;
+        used += static_cast<size_t>(snprintf(this->dumpBuffer + used, GfxDiagPolicy::DumpLength - used,
+            "commandCapture gpu=0x%llx size=0x%x consumed=0x%x words=0x%x\n",
+            this->commandCaptureGpuAddress, this->commandCaptureSizeDwords,
+            this->commandCaptureConsumedDwords, captureWords));
+        for (UInt32 index = 0; index < captureWords && used < GfxDiagPolicy::DumpLength; index += 8) {
+            used += static_cast<size_t>(snprintf(this->dumpBuffer + used, GfxDiagPolicy::DumpLength - used,
+                "cmd[%04x]", index));
+            for (UInt32 word = 0; word < 8 && index + word < captureWords && used < GfxDiagPolicy::DumpLength;
+                word += 1) {
+                used += static_cast<size_t>(snprintf(this->dumpBuffer + used, GfxDiagPolicy::DumpLength - used,
+                    " %08x", this->commandCaptureWords[index + word]));
+            }
+            used += static_cast<size_t>(snprintf(this->dumpBuffer + used, GfxDiagPolicy::DumpLength - used, "\n"));
+        }
+        for (UInt32 index = 0; index < this->fenceCount && used < GfxDiagPolicy::DumpLength; index += 1) {
+            const auto &fence = this->fences[index];
+            used += static_cast<size_t>(snprintf(this->dumpBuffer + used, GfxDiagPolicy::DumpLength - used,
+                "fence offset=0x%x address=0x%llx expected=0x%llx actual=unavailable\n",
+                fence.offset, fence.address, fence.expected));
+        }
+    }
+
     const size_t perEntry = 112;
     const size_t available = used < GfxDiagPolicy::DumpLength ? GfxDiagPolicy::DumpLength - used : 0;
     const size_t maxEntries = available / perEntry;
@@ -305,10 +396,15 @@ void GfxDiag::stallCheckCallback(thread_call_param_t param0, thread_call_param_t
     diag->workSubmittedReported = diag->workSubmittedCount;
     IOSimpleLockUnlockEnableInterrupt(diag->lock, interruptState);
 
+    bool hasStalled = false;
     for (UInt32 index = 0; index < ChannelSlots; index += 1) {
         if (outstanding[index] == 0 || busySeconds[index] < 3) { continue; }
+        hasStalled = true;
         diag->record(GfxDiagTag::QueueEvent, index, static_cast<UInt32>(busySeconds[index]), 3);
     }
+    // Start the detailed register stream only after the existing three-second
+    // stall threshold, so normal high-throughput workloads do not flood the ring.
+    if (hasStalled) { diag->sampleProgress(2); }
     if (workCount > 0) { diag->record(GfxDiagTag::QueueEvent, 0xFFFFU, workCount, 2); }
 
     if (diag->checkCall != nullptr) {
@@ -382,9 +478,13 @@ void GfxDiag::heartbeatCallback(thread_call_param_t param0, thread_call_param_t)
 }
 
 UInt64 GfxDiag::uptimeSeconds() {
+    return uptimeNanoseconds() / 1000000000ULL;
+}
+
+UInt64 GfxDiag::uptimeNanoseconds() {
     UInt64 nanoseconds = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &nanoseconds);
-    return nanoseconds / 1000000000ULL;
+    return nanoseconds;
 }
 
 #endif    // NOOTRX_GFX_DIAG

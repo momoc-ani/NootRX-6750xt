@@ -9,6 +9,13 @@
 static void testGfxDiagPolicy() {
     using namespace GfxDiagPolicy;
 
+    assert(ProgressSampleSeconds == 1);
+    assert(ResetProgressSamples == 2);
+    assert(CommandCaptureMaxDwords == 0x480);
+    assert(SubmitInfoTimestampOffset == 0x18);
+    assert(HwChannelSubmittedOffset == 0x80);
+    assert(HwChannelCompletedOffset == 0x84);
+
     assert(!isTarget(false, TargetDeviceId));
     assert(isTarget(true, TargetDeviceId));
     assert(!isTarget(true, 0x73FF));
