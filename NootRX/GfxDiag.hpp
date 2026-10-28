@@ -33,8 +33,6 @@ enum class GfxDiagTag : UInt32 {
     QueueAnchor,
     // One RELEASE_MEM observation: a=packet offset, b=address low, c=expected low.
     FenceAnchor,
-    // Actual fence value when safely covered by the mapped command buffer: a=offset, b=low, c=high.
-    FenceActual,
     // SMU activity since the previous stall sample: a=sample id, b=message id, c=delta.
     PowerSnapshot,
     // Command-capture size domains: a=AMD size, b=CP command size, c=CP remain, result=consumed.
@@ -223,8 +221,6 @@ class GfxDiag {
         UInt32 offset {0};
         UInt64 address {0};
         UInt64 expected {0};
-        UInt64 actual {0};
-        bool actualAvailable {false};
     };
     FenceObservation fences[8] {};
     UInt32 fenceCount {0};

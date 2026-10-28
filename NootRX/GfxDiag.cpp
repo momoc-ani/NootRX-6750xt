@@ -208,15 +208,6 @@ void GfxDiag::storeCommandCapture(UInt64 gpuAddress, UInt32 commandSizeDwords, U
             (static_cast<UInt64>(this->commandCaptureWords[index + 4]) << 32);
         fence.expected = static_cast<UInt64>(this->commandCaptureWords[index + 5]) |
             (static_cast<UInt64>(this->commandCaptureWords[index + 6]) << 32);
-        const auto mappedBytes = static_cast<UInt64>(count) * sizeof(UInt32);
-        const auto isKernelMapped = (mappedAddress & 0xFFFF800000000000ULL) == 0xFFFF800000000000ULL;
-        if (isKernelMapped &&
-            GfxDiagPolicy::containsGpuRange(gpuAddress, mappedBytes, fence.address, sizeof(UInt64))) {
-            const auto mappedOffset = fence.address - gpuAddress;
-            const auto *actualWords = reinterpret_cast<const UInt32 *>(mappedAddress + mappedOffset);
-            fence.actual = static_cast<UInt64>(actualWords[0]) | (static_cast<UInt64>(actualWords[1]) << 32);
-            fence.actualAvailable = true;
-        }
     }
     this->fenceCount = foundFenceCount;
     for (UInt32 index = 0; index < foundFenceCount; index += 1) { this->fences[index] = foundFences[index]; }
@@ -224,12 +215,7 @@ void GfxDiag::storeCommandCapture(UInt64 gpuAddress, UInt32 commandSizeDwords, U
     for (UInt32 index = 0; index < foundFenceCount; index += 1) {
         const auto &fence = this->fences[index];
         this->record(GfxDiagTag::FenceAnchor, fence.offset,
-            static_cast<UInt32>(fence.address), static_cast<UInt32>(fence.expected),
-            fence.actualAvailable ? 1 : 0);
-        if (fence.actualAvailable) {
-            this->record(GfxDiagTag::FenceActual, fence.offset, static_cast<UInt32>(fence.actual),
-                static_cast<UInt32>(fence.actual >> 32));
-        }
+            static_cast<UInt32>(fence.address), static_cast<UInt32>(fence.expected), 0);
     }
     this->record(GfxDiagTag::CommandCaptureSummary, commandSizeDwords, cpCmdSizeDwords, remainDwords, consumedDwords);
 }
@@ -351,15 +337,9 @@ void GfxDiag::publishDump(const char *reason) {
         }
         for (UInt32 index = 0; index < this->fenceCount && used < GfxDiagPolicy::DumpLength; index += 1) {
             const auto &fence = this->fences[index];
-            if (fence.actualAvailable) {
-                used += static_cast<size_t>(snprintf(this->dumpBuffer + used, GfxDiagPolicy::DumpLength - used,
-                    "fence offset=0x%x address=0x%llx expected=0x%llx actual=0x%llx available=1\n",
-                    fence.offset, fence.address, fence.expected, fence.actual));
-            } else {
-                used += static_cast<size_t>(snprintf(this->dumpBuffer + used, GfxDiagPolicy::DumpLength - used,
-                    "fence offset=0x%x address=0x%llx expected=0x%llx actual=unavailable available=0\n",
-                    fence.offset, fence.address, fence.expected));
-            }
+            used += static_cast<size_t>(snprintf(this->dumpBuffer + used, GfxDiagPolicy::DumpLength - used,
+                "fence offset=0x%x address=0x%llx expected=0x%llx actual=unavailable available=0\n",
+                fence.offset, fence.address, fence.expected));
         }
     }
 
