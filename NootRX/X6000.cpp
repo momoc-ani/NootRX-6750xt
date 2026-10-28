@@ -18,6 +18,11 @@ static KernelPatcher::KextInfo kextRadeonX6000 {
     KernelPatcher::KextInfo::Unloaded,
 };
 
+// Accepts only canonical kernel virtual addresses before a diagnostic hook dereferences them.
+static bool isKernelVirtualAddress(UInt64 address) {
+    return (address & 0xFFFF800000000000ULL) == 0xFFFF800000000000ULL;
+}
+
 X6000 *X6000::callback = nullptr;
 
 void X6000::init() {
@@ -185,12 +190,14 @@ UInt64 X6000::wrapWorkSubmitted(UInt64 a0, UInt64 a1, UInt64 a2, UInt64 a3, UInt
 
 UInt64 X6000::wrapMapCmdBuffers(UInt64 a0, UInt64 a1, UInt64 a2, UInt64 a3, UInt64 a4, UInt64 a5) {
     const auto original = callback->orgMapCmdBuffers;
-    typedef UInt64 (*MapFunc)(UInt64, UInt64, UInt64, UInt64, UInt64, UInt64);
-    const auto result = original == 0 ? 0 : reinterpret_cast<MapFunc>(original)(a0, a1, a2, a3, a4, a5);
-    if (result != 0 && a3 != 0) {
-        auto *mapped = reinterpret_cast<UInt64 *>(a3);
-        auto *buffer = reinterpret_cast<UInt8 *>(a1);
-        if (mapped[0] != 0 && buffer != nullptr) {
+    typedef void (*MapFunc)(UInt64, UInt32, UInt64);
+    // The resolved symbol is a void-style helper with ABI (commandBuffer, count, mappedArray).
+    // The caller ignores RAX, so never use the undefined return register as a success flag.
+    if (original != 0) { reinterpret_cast<MapFunc>(original)(a0, static_cast<UInt32>(a1), a2); }
+    if (a1 == 1 && isKernelVirtualAddress(a2) && isKernelVirtualAddress(a0)) {
+        auto *mapped = reinterpret_cast<UInt64 *>(a2);
+        auto *buffer = reinterpret_cast<UInt8 *>(a0);
+        if (isKernelVirtualAddress(mapped[0])) {
             const auto size = *reinterpret_cast<UInt32 *>(buffer + 0x4);
             const auto address = *reinterpret_cast<UInt64 *>(buffer + 0x10);
             const auto count = size > GfxDiagPolicy::CommandCaptureMaxDwords ?
@@ -198,7 +205,7 @@ UInt64 X6000::wrapMapCmdBuffers(UInt64 a0, UInt64 a1, UInt64 a2, UInt64 a3, UInt
             captureMappedCommand(address, size, mapped[0], count);
         }
     }
-    return result;
+    return 0;
 }
 
 void X6000::captureMappedCommand(UInt64 gpuAddress, UInt32 sizeDwords, UInt64 mappedAddress, UInt32 count) {
