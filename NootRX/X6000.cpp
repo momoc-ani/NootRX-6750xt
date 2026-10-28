@@ -84,12 +84,6 @@ bool X6000::processKext(KernelPatcher &patcher, size_t id, mach_vm_address_t sli
             gfxDiag->record(GfxDiagTag::Boot, 0x3000, queueMask, 0);
             SYSLOG("X6000", "Queue probe route mask: 0x%X", queueMask);
 
-            RouteRequestPlus mapRequest {"__ZN28AMDRadeonX6000_IAMDHWChannel13mapCmdBuffersEP18AMD_COMMAND_BUFFERjP13AMD_MAPPED_CB",
-                wrapMapCmdBuffers, this->orgMapCmdBuffers};
-            const auto mapInstalled = mapRequest.route(patcher, id, slide, size);
-            if (!mapInstalled) { patcher.clearError(); }
-            gfxDiag->record(GfxDiagTag::Boot, 0x5001, mapInstalled ? 1 : 0, 0);
-
             installExecutionPointLocator(patcher, id);
         }
 
@@ -184,42 +178,6 @@ UInt64 X6000::wrapChannelComplete(UInt64 a0, UInt64 a1, UInt64 a2, UInt64 a3, UI
 
 UInt64 X6000::wrapWorkSubmitted(UInt64 a0, UInt64 a1, UInt64 a2, UInt64 a3, UInt64 a4, UInt64 a5) {
     return runQueueProbe(2, a0, a1, a2, a3, a4, a5);
-}
-
-UInt64 X6000::wrapMapCmdBuffers(UInt64 a0, UInt64 a1, UInt64 a2, UInt64 a3, UInt64 a4, UInt64 a5) {
-    (void)a3;
-    (void)a4;
-    (void)a5;
-    const auto original = callback->orgMapCmdBuffers;
-    typedef void (*MapFunc)(UInt64, UInt32, UInt64);
-    // The resolved symbol is a void-style helper with ABI (commandBuffer, count, mappedArray).
-    // The caller ignores RAX, so never use the undefined return register as a success flag.
-    if (original != 0) { reinterpret_cast<MapFunc>(original)(a0, static_cast<UInt32>(a1), a2); }
-    if (a1 == 1 && isKernelVirtualAddress(a2) && isKernelVirtualAddress(a0)) {
-        auto *mapped = reinterpret_cast<UInt64 *>(a2);
-        auto *buffer = reinterpret_cast<UInt8 *>(a0);
-        if (isKernelVirtualAddress(mapped[0])) {
-            const auto size = *reinterpret_cast<UInt32 *>(buffer + 0x4);
-            const auto address = *reinterpret_cast<UInt64 *>(buffer + 0x10);
-            const auto count = size > GfxDiagPolicy::CommandCaptureMaxDwords ?
-                GfxDiagPolicy::CommandCaptureMaxDwords : size;
-            captureMappedCommand(address, size, mapped[0], count);
-        }
-    }
-    return 0;
-}
-
-void X6000::captureMappedCommand(UInt64 gpuAddress, UInt32 sizeDwords, UInt64 mappedAddress, UInt32 count) {
-    auto *diag = NootRXMain::callback->getGfxDiag();
-    if (diag == nullptr || mappedAddress == 0 || count == 0) { return; }
-    const auto ibBase = (static_cast<UInt64>(NootRXMain::callback->readReg32(mmCP_IB1_BASE_HI) & 0xFFFF) << 32) |
-        NootRXMain::callback->readReg32(mmCP_IB1_BASE_LO);
-    if (ibBase != gpuAddress) { return; }
-    const auto bufSize = NootRXMain::callback->readReg32(mmCP_IB1_CMD_BUFSZ);
-    const auto remain = NootRXMain::callback->readReg32(mmCP_IB1_BUFSZ_REMAIN);
-    const auto consumed = bufSize >= remain ? bufSize - remain : 0;
-    diag->storeCommandCapture(gpuAddress, sizeDwords, bufSize, remain, consumed, mappedAddress,
-        reinterpret_cast<const UInt32 *>(mappedAddress), count);
 }
 
 void X6000::captureHangRegisters() {

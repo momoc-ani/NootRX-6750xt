@@ -22,7 +22,6 @@ class X6000 {
 #if NOOTRX_GFX_DIAG
     mach_vm_address_t orgResetProbes[3] {};
     mach_vm_address_t orgQueueProbes[3] {};
-    mach_vm_address_t orgMapCmdBuffers {0};
 #endif
 
     static IOReturn wrapGetHWInfo(IOService *accelVideoCtx, void *hwInfo);
@@ -38,8 +37,6 @@ class X6000 {
     static UInt64 wrapChannelSubmit(UInt64, UInt64, UInt64, UInt64, UInt64, UInt64);
     static UInt64 wrapChannelComplete(UInt64, UInt64, UInt64, UInt64, UInt64, UInt64);
     static UInt64 wrapWorkSubmitted(UInt64, UInt64, UInt64, UInt64, UInt64, UInt64);
-    static UInt64 wrapMapCmdBuffers(UInt64, UInt64, UInt64, UInt64, UInt64, UInt64);
-    static void captureMappedCommand(UInt64 gpuAddress, UInt32 sizeDwords, UInt64 mappedAddress, UInt32 count);
     static UInt64 runQueueProbe(UInt32 probe, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64);
 
     // Reads the driver's GC hang register list once at hang time and records every value.

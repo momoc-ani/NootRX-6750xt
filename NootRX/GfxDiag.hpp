@@ -31,12 +31,8 @@ enum class GfxDiagTag : UInt32 {
     ProgressSample,
     // Submit/completion anchor: a=channel index, b=timestamp, c=sample kind.
     QueueAnchor,
-    // One RELEASE_MEM observation: a=packet offset, b=address low, c=expected low.
-    FenceAnchor,
     // SMU activity since the previous stall sample: a=sample id, b=message id, c=delta.
     PowerSnapshot,
-    // Command-capture size domains: a=AMD size, b=CP command size, c=CP remain, result=consumed.
-    CommandCaptureSummary,
 };
 
 // One fixed-size ring slot. Text is truncated and never contains kernel or GPU addresses.
@@ -81,7 +77,6 @@ class GfxDiag {
     void setProgressSampler(ProgressSampler) {}
     void sampleProgress(UInt32) {}
     void recordQueueAnchor(UInt32, UInt32, UInt32, UInt32, UInt32) {}
-    void storeCommandCapture(UInt64, UInt32, UInt32, UInt32, UInt32, UInt64, const UInt32 *, UInt32) {}
 };
 
 #else
@@ -138,9 +133,6 @@ class GfxDiag {
     void recordQueueAnchor(UInt32 kind, UInt32 channelIndex, UInt32 timestamp, UInt32 submitted,
         UInt32 completed);
 
-    // Copies a mapped command buffer and records the distinct command-object and CP size domains.
-    void storeCommandCapture(UInt64 gpuAddress, UInt32 commandSizeDwords, UInt32 cpCmdSizeDwords,
-        UInt32 remainDwords, UInt32 consumedDwords, UInt64 mappedAddress, const UInt32 *words, UInt32 wordCount);
 
     // Publishes the current ring as one bounded IORegistry string for a user-space collector.
     void publishDump(const char *reason);
@@ -208,22 +200,6 @@ class GfxDiag {
     ProgressSampler progressSampler {nullptr};
     UInt32 progressSampleSequence {0};
     UInt64 queueAnchorSequence {0};
-    UInt64 commandCaptureGpuAddress {0};
-    UInt32 commandCaptureCommandSizeDwords {0};
-    UInt32 commandCaptureCpCmdSizeDwords {0};
-    UInt32 commandCaptureRemainDwords {0};
-    UInt32 commandCaptureConsumedDwords {0};
-    UInt32 commandCaptureMappedDwords {0};
-    UInt32 commandCaptureCount {0};
-    UInt64 commandCaptureUptimeNanoseconds {0};
-    UInt32 commandCaptureWords[GfxDiagPolicy::CommandCaptureMaxDwords] {};
-    struct FenceObservation {
-        UInt32 offset {0};
-        UInt64 address {0};
-        UInt64 expected {0};
-    };
-    FenceObservation fences[8] {};
-    UInt32 fenceCount {0};
     UInt64 dumpSeq {0};
     UInt64 lastFlushSeconds {0};
     bool enabled {false};

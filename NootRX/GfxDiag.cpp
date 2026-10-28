@@ -179,47 +179,6 @@ void GfxDiag::recordQueueAnchor(UInt32 kind, UInt32 channelIndex, UInt32 timesta
     this->record(GfxDiagTag::QueueAnchor, submitted, completed, kind, static_cast<SInt32>(sequence));
 }
 
-void GfxDiag::storeCommandCapture(UInt64 gpuAddress, UInt32 commandSizeDwords, UInt32 cpCmdSizeDwords,
-    UInt32 remainDwords, UInt32 consumedDwords, UInt64 mappedAddress, const UInt32 *words, UInt32 wordCount) {
-    if (!this->enabled || this->lock == nullptr || words == nullptr) { return; }
-
-    const auto count = wordCount > GfxDiagPolicy::CommandCaptureMaxDwords ?
-        GfxDiagPolicy::CommandCaptureMaxDwords : wordCount;
-    const auto interruptState = IOSimpleLockLockDisableInterrupt(this->lock);
-    this->commandCaptureGpuAddress = gpuAddress;
-    this->commandCaptureCommandSizeDwords = commandSizeDwords;
-    this->commandCaptureCpCmdSizeDwords = cpCmdSizeDwords;
-    this->commandCaptureRemainDwords = remainDwords;
-    this->commandCaptureConsumedDwords = consumedDwords;
-    this->commandCaptureMappedDwords = count;
-    this->commandCaptureCount = count;
-    this->commandCaptureUptimeNanoseconds = uptimeNanoseconds();
-    for (UInt32 index = 0; index < count; index += 1) { this->commandCaptureWords[index] = words[index]; }
-    FenceObservation foundFences[8] {};
-    UInt32 foundFenceCount = 0;
-    for (UInt32 index = 0; index + 7 < count && foundFenceCount < 8; index += 1) {
-        const auto header = this->commandCaptureWords[index];
-        if ((header & 0xFF00FF00U) != 0xC0004900U) { continue; }
-        const auto packetDwords = ((header >> 16) & 0x3FFFU) + 2U;
-        if (packetDwords < 8 || index + packetDwords > count) { continue; }
-        auto &fence = foundFences[foundFenceCount++];
-        fence.offset = index;
-        fence.address = static_cast<UInt64>(this->commandCaptureWords[index + 3]) |
-            (static_cast<UInt64>(this->commandCaptureWords[index + 4]) << 32);
-        fence.expected = static_cast<UInt64>(this->commandCaptureWords[index + 5]) |
-            (static_cast<UInt64>(this->commandCaptureWords[index + 6]) << 32);
-    }
-    this->fenceCount = foundFenceCount;
-    for (UInt32 index = 0; index < foundFenceCount; index += 1) { this->fences[index] = foundFences[index]; }
-    IOSimpleLockUnlockEnableInterrupt(this->lock, interruptState);
-    for (UInt32 index = 0; index < foundFenceCount; index += 1) {
-        const auto &fence = this->fences[index];
-        this->record(GfxDiagTag::FenceAnchor, fence.offset,
-            static_cast<UInt32>(fence.address), static_cast<UInt32>(fence.expected), 0);
-    }
-    this->record(GfxDiagTag::CommandCaptureSummary, commandSizeDwords, cpCmdSizeDwords, remainDwords, consumedDwords);
-}
-
 // Maps one channel object to a stable small index; kernel pointers never leave the kext.
 UInt32 GfxDiag::channelIndexLocked(UInt64 channel) {
     if (channel == 0) { return 0xFFFFFFFFU; }
@@ -312,36 +271,6 @@ void GfxDiag::publishDump(const char *reason) {
             id, this->smuMessageCounters[id]));
     }
     used += static_cast<size_t>(snprintf(this->dumpBuffer + used, GfxDiagPolicy::DumpLength - used, "\n"));
-
-    // Publish the bounded mapped command capture before the event ring so the report
-    // remains useful even when high-rate events consume the remaining dump space.
-    const auto captureCount = this->commandCaptureCount;
-    if (captureCount > 0 && used < GfxDiagPolicy::DumpLength) {
-        const auto captureWords = captureCount > GfxDiagPolicy::CommandCaptureMaxDwords ?
-            GfxDiagPolicy::CommandCaptureMaxDwords : captureCount;
-        used += static_cast<size_t>(snprintf(this->dumpBuffer + used, GfxDiagPolicy::DumpLength - used,
-            "commandCapture gpu=0x%llx amdSize=0x%x cpCmdSize=0x%x cpRemain=0x%x consumed=0x%x mapped=0x%x tNs=%llu\n",
-            this->commandCaptureGpuAddress, this->commandCaptureCommandSizeDwords,
-            this->commandCaptureCpCmdSizeDwords, this->commandCaptureRemainDwords,
-            this->commandCaptureConsumedDwords, this->commandCaptureMappedDwords,
-            this->commandCaptureUptimeNanoseconds));
-        for (UInt32 index = 0; index < captureWords && used < GfxDiagPolicy::DumpLength; index += 8) {
-            used += static_cast<size_t>(snprintf(this->dumpBuffer + used, GfxDiagPolicy::DumpLength - used,
-                "cmd[%04x]", index));
-            for (UInt32 word = 0; word < 8 && index + word < captureWords && used < GfxDiagPolicy::DumpLength;
-                word += 1) {
-                used += static_cast<size_t>(snprintf(this->dumpBuffer + used, GfxDiagPolicy::DumpLength - used,
-                    " %08x", this->commandCaptureWords[index + word]));
-            }
-            used += static_cast<size_t>(snprintf(this->dumpBuffer + used, GfxDiagPolicy::DumpLength - used, "\n"));
-        }
-        for (UInt32 index = 0; index < this->fenceCount && used < GfxDiagPolicy::DumpLength; index += 1) {
-            const auto &fence = this->fences[index];
-            used += static_cast<size_t>(snprintf(this->dumpBuffer + used, GfxDiagPolicy::DumpLength - used,
-                "fence offset=0x%x address=0x%llx expected=0x%llx actual=unavailable available=0\n",
-                fence.offset, fence.address, fence.expected));
-        }
-    }
 
     const size_t perEntry = 160;
     const size_t available = used < GfxDiagPolicy::DumpLength ? GfxDiagPolicy::DumpLength - used : 0;
